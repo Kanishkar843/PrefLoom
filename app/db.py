@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 from uuid import uuid4
-from sqlalchemy import create_engine, String, JSON, ForeignKey, UniqueConstraint
+from sqlalchemy import BigInteger, create_engine, String, JSON, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -76,6 +76,14 @@ class Approval(Base):
     action: Mapped[str] = mapped_column(String(64))
     payload: Mapped[dict] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(20), default="pending")
+
+
+class ApprovalLease(Base):
+    __tablename__ = "approval_leases"
+    approval_id: Mapped[str] = mapped_column(
+        ForeignKey("approval_requests.id", ondelete="CASCADE"), primary_key=True
+    )
+    expires_at: Mapped[int] = mapped_column(BigInteger)
 
 
 class Audit(Base):

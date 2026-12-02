@@ -20,11 +20,13 @@ from .db import (
     Message,
     Invocation,
     Approval,
+    ApprovalLease,
     Audit,
     SessionLease,
     MemoryRevision,
 )
-from .agent import graph
+from .agent import graph, ProfileFields
+from .security import SecurityBoundary
 
 
 @asynccontextmanager
@@ -41,7 +43,7 @@ limits = defaultdict(deque)
 
 @app.middleware("http")
 async def bounds(request: Request, call_next):
-    rid = str(uuid4())
+    rid = request.state.request_id
     key = hashlib.sha256(
         request.headers.get(
             "authorization", request.client.host if request.client else "local"
@@ -70,12 +72,16 @@ async def bounds(request: Request, call_next):
     return response
 
 
+app.add_middleware(SecurityBoundary)
+
+
 def db():
     with Session() as session:
         yield session
 
 
 def user(request: Request, s=Depends(db)):
+    require_demo_mode()
     token = request.headers.get("Authorization", "").removeprefix("Bearer ")
     u = s.scalar(
         select(User).where(
@@ -85,7 +91,7 @@ def user(request: Request, s=Depends(db)):
     if not u:
         raise HTTPException(401, "Create a local demo session first")
     lease = s.get(SessionLease, u.id)
-    if lease and (
+    if not lease or (
         lease.revoked
         or datetime.fromisoformat(lease.expires_at) <= datetime.now(timezone.utc)
     ):
@@ -100,12 +106,21 @@ class Chat(BaseModel):
 
 
 class Memory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     key: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_ -]+$")
     value: str = Field(min_length=1, max_length=500)
 
 
 class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     approved: bool
+
+
+def require_demo_mode():
+    # Anonymous bearer sessions are only an offline local demonstration.
+    # Never let an old demo token become a provider credential after a mode switch.
+    if os.getenv("VERCEL") or os.getenv("AGENT_MODE", "offline") != "offline":
+        raise HTTPException(503, "Managed authentication is required; demo access is disabled")
 
 
 @app.get("/health")
@@ -129,10 +144,11 @@ def ready(s=Depends(db)):
 
 @app.post("/sessions")
 def session(s=Depends(db)):
+    require_demo_mode()
     token = secrets.token_urlsafe(32)
     u = User(token_hash=hashlib.sha256(token.encode()).hexdigest())
     s.add(u)
-    s.commit()
+    s.flush()
     s.add_all(
         [
             Profile(user_id=u.id, data={}),
@@ -157,8 +173,7 @@ def memory(u=Depends(user), s=Depends(db)):
 
 @app.post("/memory")
 def propose(data: Memory, u=Depends(user), s=Depends(db)):
-    a = Approval(user_id=u, action="save_preference", payload=data.model_dump())
-    s.add(a)
+    a = create_approval(s, u, "save_preference", data.model_dump())
     s.commit()
     return {"approval_id": a.id}
 
@@ -187,11 +202,31 @@ def profile(u=Depends(user), s=Depends(db)):
 @app.get("/approvals")
 def approvals(u=Depends(user), s=Depends(db)):
     return [
-        {"id": a.id, "action": a.action, "payload": a.payload, "status": a.status}
-        for a in s.scalars(
-            select(Approval).where(Approval.user_id == u, Approval.status == "pending")
+        {
+            "id": approval.id,
+            "action": approval.action,
+            "payload": approval.payload,
+            "status": approval.status,
+            "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
+        }
+        for approval, expires_at in s.execute(
+            select(Approval, ApprovalLease.expires_at)
+            .join(ApprovalLease)
+            .where(
+                Approval.user_id == u,
+                Approval.status == "pending",
+                ApprovalLease.expires_at > time.time(),
+            )
         )
     ]
+
+
+def create_approval(s, user_id, action, payload):
+    approval = Approval(user_id=user_id, action=action, payload=payload)
+    s.add(approval)
+    s.flush()
+    s.add(ApprovalLease(approval_id=approval.id, expires_at=int(time.time()) + 900))
+    return approval
 
 
 @app.post("/approvals/{approval_id}")
@@ -205,16 +240,27 @@ def decide(approval_id: str, data: Decision, u=Depends(user), s=Depends(db)):
         raise HTTPException(404, "Approval not found")
     if a.status != "pending":
         raise HTTPException(409, "Already resolved")
+    deadline = s.get(ApprovalLease, approval_id)
+    if deadline is None or deadline.expires_at <= time.time():
+        raise HTTPException(410, "Approval expired. Request a new proposal.")
     claimed = s.execute(
         update(Approval)
         .where(
             Approval.id == approval_id,
             Approval.user_id == u,
             Approval.status == "pending",
+            select(ApprovalLease.approval_id)
+            .where(
+                ApprovalLease.approval_id == approval_id,
+                ApprovalLease.expires_at > time.time(),
+            )
+            .exists(),
         )
         .values(status="processing")
     )
     if claimed.rowcount != 1:
+        if deadline.expires_at <= time.time():
+            raise HTTPException(410, "Approval expired. Request a new proposal.")
         raise HTTPException(409, "Already resolved")
     s.execute(select(User).where(User.id == u).with_for_update())
     if data.approved:
@@ -234,7 +280,7 @@ def decide(approval_id: str, data: Decision, u=Depends(user), s=Depends(db)):
                 )
             )
         elif a.action == "update_profile":
-            s.get(Profile, u).data = a.payload
+            s.get(Profile, u).data = ProfileFields.model_validate(a.payload).model_dump()
         else:
             raise HTTPException(400, "Unsupported action")
     a.status = "approved" if data.approved else "rejected"
@@ -294,9 +340,7 @@ def run_chat(data, u, s):
                 Memory.model_validate(proposal["payload"])
             except ValueError:
                 raise HTTPException(422, "Invalid preference key/value")
-        a = Approval(user_id=u, action=proposal["action"], payload=proposal["payload"])
-        s.add(a)
-        s.flush()
+        a = create_approval(s, u, proposal["action"], proposal["payload"])
         result["approval_id"] = a.id
     s.add_all(
         [
