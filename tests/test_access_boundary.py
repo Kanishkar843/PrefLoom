@@ -1,6 +1,6 @@
 import pytest
 from datetime import datetime, timedelta, timezone
-from app.db import Session, SessionLease
+from app.db import ApprovalLease, Session, SessionLease
 from test_hardening import c
 
 
@@ -62,6 +62,31 @@ def test_approval_cannot_replace_parameters(c):
         == 200
     )
     assert c.get("/memory", headers=h).json()[0]["value"] == "Remote"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_expired_approval_cannot_change_memory(c, legacy):
+    headers = {"Authorization": "Bearer " + c.post("/sessions").json()["token"]}
+    approval_id = c.post(
+        "/chat", headers=headers, json={"text": "/remember location=Remote"}
+    ).json()["approval_id"]
+    pending = c.get("/approvals", headers=headers).json()
+    assert pending[0]["id"] == approval_id
+    assert datetime.fromisoformat(pending[0]["expires_at"]) > datetime.now(timezone.utc)
+
+    with Session.begin() as db:
+        lease = db.get(ApprovalLease, approval_id)
+        if legacy:
+            db.delete(lease)
+        else:
+            lease.expires_at = int(datetime.now(timezone.utc).timestamp()) - 1
+
+    assert c.get("/approvals", headers=headers).json() == []
+    decision = c.post(
+        "/approvals/" + approval_id, headers=headers, json={"approved": True}
+    )
+    assert decision.status_code == 410
+    assert c.get("/memory", headers=headers).json() == []
 
 
 def test_size_limit_and_security_headers(c):

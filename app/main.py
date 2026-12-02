@@ -20,6 +20,7 @@ from .db import (
     Message,
     Invocation,
     Approval,
+    ApprovalLease,
     Audit,
     SessionLease,
     MemoryRevision,
@@ -172,8 +173,7 @@ def memory(u=Depends(user), s=Depends(db)):
 
 @app.post("/memory")
 def propose(data: Memory, u=Depends(user), s=Depends(db)):
-    a = Approval(user_id=u, action="save_preference", payload=data.model_dump())
-    s.add(a)
+    a = create_approval(s, u, "save_preference", data.model_dump())
     s.commit()
     return {"approval_id": a.id}
 
@@ -202,11 +202,31 @@ def profile(u=Depends(user), s=Depends(db)):
 @app.get("/approvals")
 def approvals(u=Depends(user), s=Depends(db)):
     return [
-        {"id": a.id, "action": a.action, "payload": a.payload, "status": a.status}
-        for a in s.scalars(
-            select(Approval).where(Approval.user_id == u, Approval.status == "pending")
+        {
+            "id": approval.id,
+            "action": approval.action,
+            "payload": approval.payload,
+            "status": approval.status,
+            "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
+        }
+        for approval, expires_at in s.execute(
+            select(Approval, ApprovalLease.expires_at)
+            .join(ApprovalLease)
+            .where(
+                Approval.user_id == u,
+                Approval.status == "pending",
+                ApprovalLease.expires_at > time.time(),
+            )
         )
     ]
+
+
+def create_approval(s, user_id, action, payload):
+    approval = Approval(user_id=user_id, action=action, payload=payload)
+    s.add(approval)
+    s.flush()
+    s.add(ApprovalLease(approval_id=approval.id, expires_at=int(time.time()) + 900))
+    return approval
 
 
 @app.post("/approvals/{approval_id}")
@@ -220,16 +240,27 @@ def decide(approval_id: str, data: Decision, u=Depends(user), s=Depends(db)):
         raise HTTPException(404, "Approval not found")
     if a.status != "pending":
         raise HTTPException(409, "Already resolved")
+    deadline = s.get(ApprovalLease, approval_id)
+    if deadline is None or deadline.expires_at <= time.time():
+        raise HTTPException(410, "Approval expired. Request a new proposal.")
     claimed = s.execute(
         update(Approval)
         .where(
             Approval.id == approval_id,
             Approval.user_id == u,
             Approval.status == "pending",
+            select(ApprovalLease.approval_id)
+            .where(
+                ApprovalLease.approval_id == approval_id,
+                ApprovalLease.expires_at > time.time(),
+            )
+            .exists(),
         )
         .values(status="processing")
     )
     if claimed.rowcount != 1:
+        if deadline.expires_at <= time.time():
+            raise HTTPException(410, "Approval expired. Request a new proposal.")
         raise HTTPException(409, "Already resolved")
     s.execute(select(User).where(User.id == u).with_for_update())
     if data.approved:
@@ -309,9 +340,7 @@ def run_chat(data, u, s):
                 Memory.model_validate(proposal["payload"])
             except ValueError:
                 raise HTTPException(422, "Invalid preference key/value")
-        a = Approval(user_id=u, action=proposal["action"], payload=proposal["payload"])
-        s.add(a)
-        s.flush()
+        a = create_approval(s, u, proposal["action"], proposal["payload"])
         result["approval_id"] = a.id
     s.add_all(
         [
