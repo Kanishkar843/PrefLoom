@@ -1,9 +1,11 @@
+from datetime import datetime, timezone
+
 import os
 
 os.environ["DATABASE_URL"] = "sqlite:///./test-hardening.db"
 from fastapi.testclient import TestClient
 from app.main import app
-from app.db import Base, engine
+from app.db import ApprovalLease, Base, Session, engine
 from app.provider import plan, ProviderUnavailable
 import httpx, pytest
 
@@ -118,3 +120,28 @@ def test_provider_structured_profile_is_only_a_proposal(c, monkeypatch):
     assert c.get("/profile", headers=h).json() == {}
     c.post("/approvals/" + r["approval_id"], headers=h, json={"approved": True})
     assert c.get("/profile", headers=h).json()["skills"] == ["python", "sql"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_expired_approval_cannot_change_memory(c, legacy):
+    headers = {"Authorization": "Bearer " + c.post("/sessions").json()["token"]}
+    approval_id = c.post(
+        "/chat", headers=headers, json={"text": "/remember location=Remote"}
+    ).json()["approval_id"]
+    pending = c.get("/approvals", headers=headers).json()
+    assert pending[0]["id"] == approval_id
+    assert datetime.fromisoformat(pending[0]["expires_at"]) > datetime.now(timezone.utc)
+
+    with Session.begin() as db:
+        lease = db.get(ApprovalLease, approval_id)
+        if legacy:
+            db.delete(lease)
+        else:
+            lease.expires_at = int(datetime.now(timezone.utc).timestamp()) - 1
+
+    assert c.get("/approvals", headers=headers).json() == []
+    decision = c.post(
+        "/approvals/" + approval_id, headers=headers, json={"approved": True}
+    )
+    assert decision.status_code == 410
+    assert c.get("/memory", headers=headers).json() == []
