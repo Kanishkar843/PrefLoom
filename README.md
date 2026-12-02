@@ -177,3 +177,7 @@ First-party application code, interface designs and fixtures are original to thi
 Development is published on `feat/verified-agent-react` through [PR #1](https://github.com/Kanishkar843/PrefLoom/pull/1), preserving existing `main` history. Deployment status, software acceptance and evaluated-model quality are reported separately.
 
 [Frontend redesign and verification](docs/FRONTEND_REDESIGN.md)
+
+### Approval deadlines
+
+Pending approval requests expire after 15 minutes. The workspace shows the review deadline. If the deadline passes, request a fresh proposal. The migration preserves historical decisions and saved memory. Pending proposals created before the migration need a fresh review.
