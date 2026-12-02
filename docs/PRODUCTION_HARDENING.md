@@ -63,3 +63,9 @@ Added a 15-second total request-body deadline (HTTP 408) alongside the existing 
 Validation: `python -m pytest tests -q` — 20 passed; `python -m ruff check app tests --select E9,F63,F7,F82` — passed; `git diff --check` — passed. These are local tests, not deployed or real-provider acceptance.
 
 GitHub CLI CI lookup failed certificate verification (unknown certificate authority). Certificate validation was not disabled. Neon setup remains pending browser access; no production changes were made.
+
+## Approval deadlines
+
+New approval requests expire after 15 minutes. The workspace shows the review deadline and the API rejects expired decisions with HTTP 410. A pending request created before the deadline migration must be recreated. The migration preserves earlier decisions and saved memory.
+
+The local verification passed 22 Python tests, the PostgreSQL migration/restart/isolation integration check, and the selected Ruff checks.
